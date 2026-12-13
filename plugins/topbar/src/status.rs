@@ -47,6 +47,95 @@ pub(crate) unsafe fn toggle_mute() {
     }
 }
 
+/// One app's volume in the mixer: its name, level and mute, and the session that sets them.
+pub(crate) struct AppVol {
+    pub name: String,
+    pub vol: i32,
+    pub muted: bool,
+    ctl: ISimpleAudioVolume,
+}
+
+thread_local! {
+    pub(crate) static APP_VOLS: RefCell<Vec<AppVol>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The apps with an audio session on the default device, one row each (the volume mixer).
+/// Refreshed when quick settings opens; the rows stay put while it is open.
+pub(crate) unsafe fn read_app_vols() {
+    let list = (|| -> Option<Vec<AppVol>> {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let mgr: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None).ok()?;
+        let sessions = mgr.GetSessionEnumerator().ok()?;
+        let mut out: Vec<AppVol> = Vec::new();
+        let mut seen: Vec<u32> = Vec::new();
+        for i in 0..sessions.GetCount().ok()? {
+            let Ok(ctl) = sessions.GetSession(i) else { continue };
+            let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else { continue };
+            if ctl2.IsSystemSoundsSession().0 == 0 { // S_OK = system sounds, S_FALSE = an app
+                continue;
+            }
+            let pid = ctl2.GetProcessId().unwrap_or(0);
+            if pid == 0 || seen.contains(&pid) {
+                continue;
+            }
+            seen.push(pid);
+            let Ok(vol) = ctl.cast::<ISimpleAudioVolume>() else { continue };
+            let mut name = ctl2.GetDisplayName().ok().and_then(|s| {
+                let name = unsafe { s.to_string().ok() };
+                unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(s.as_ptr() as *const _)) };
+                name
+            }).unwrap_or_default();
+            if name.is_empty() || name.starts_with('@') {
+                // no display name (or a resource reference): the exe's name, as the mixer shows it
+                let p = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+                if !p.is_null() {
+                    let (mut b, mut n) = ([0u16; 520], 520u32);
+                    if QueryFullProcessImageNameW(p, 0, b.as_mut_ptr(), &mut n) != 0 {
+                        let path = String::from_utf16_lossy(&b[..n as usize]);
+                        name = std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    }
+                    CloseHandle(p);
+                }
+            }
+            if name.is_empty() {
+                continue;
+            }
+            out.push(AppVol {
+                name,
+                vol: (vol.GetMasterVolume().unwrap_or(1.0) * 100.0).round() as i32,
+                muted: vol.GetMute().map(|m| m.as_bool()).unwrap_or(false),
+                ctl: vol,
+            });
+            if out.len() >= 6 {
+                break;
+            }
+        }
+        Some(out)
+    })();
+    APP_VOLS.set(list.unwrap_or_default());
+}
+
+pub(crate) unsafe fn set_app_vol(i: usize, v: i32) {
+    APP_VOLS.with_borrow_mut(|list| {
+        if let Some(a) = list.get_mut(i) {
+            a.vol = v.clamp(0, 100);
+            a.muted = a.vol == 0;
+            let _ = a.ctl.SetMasterVolume(a.vol as f32 / 100.0, null());
+            let _ = a.ctl.SetMute(a.muted, null());
+        }
+    });
+}
+
+pub(crate) unsafe fn toggle_app_mute(i: usize) {
+    APP_VOLS.with_borrow_mut(|list| {
+        if let Some(a) = list.get_mut(i) {
+            a.muted = !a.muted;
+            let _ = a.ctl.SetMute(a.muted, null());
+        }
+    });
+}
+
 thread_local! {
     static WLAN: Cell<usize> = const { Cell::new(0) }; // WLAN client handle, opened once (opening it talks to wlansvc every time)
 }

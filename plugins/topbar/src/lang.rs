@@ -78,9 +78,44 @@ pub(crate) unsafe fn set_lang(bar: HWND, next: HKL) {
     SetTimer(bar, 7, 250, None);
 }
 
+thread_local! {
+    static IME_MODE: Cell<(u64, Option<bool>)> = const { Cell::new((0, None)) }; // (when asked, native mode on?)
+}
+
+/// Whether the foreground app's IME is in native input mode (中 / あ / 한) rather than Latin (英 / A),
+/// asked of its IME window; None when it cannot be told. Cached: the paint signature asks every tick.
+unsafe fn ime_native(tid: u32) -> Option<bool> {
+    let (at, was) = IME_MODE.get();
+    if now_ms().saturating_sub(at) < 200 {
+        return was;
+    }
+    let mut gi: GUITHREADINFO = zeroed();
+    gi.cbSize = size_of::<GUITHREADINFO>() as u32;
+    let focus = if GetGUIThreadInfo(tid, &mut gi) != 0 && !gi.hwndFocus.is_null() { gi.hwndFocus } else { app_window() };
+    let ime = windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd(focus);
+    let mut mode = 0usize;
+    // WM_IME_CONTROL / IMC_GETCONVERSIONMODE; IME_CMODE_NATIVE is bit 0
+    let ok = !ime.is_null() && SendMessageTimeoutW(ime, 0x0283, 0x0001, 0, SMTO_ABORTIFHUNG, 50, &mut mode) != 0;
+    let native = ok.then_some(mode & 1 != 0);
+    IME_MODE.set((now_ms(), native));
+    native
+}
+
 pub(crate) unsafe fn lang_name() -> String {
     let tid = GetWindowThreadProcessId(app_window(), null_mut());
     let id = GetKeyboardLayout(tid) as usize as u32 & 0xffff;
+    // a CJK IME shows its conversion mode, like Windows (中/英), not just the language code (CHT)
+    let cjk = match id & 0x3ff {
+        0x04 => Some(("中", "英")), // Chinese
+        0x11 => Some(("あ", "A")), // Japanese
+        0x12 => Some(("한", "A")), // Korean
+        _ => None,
+    };
+    if let Some((native, latin)) = cjk {
+        if let Some(on) = ime_native(tid) {
+            return if on { native } else { latin }.into();
+        }
+    }
     let mut b = [0u16; 16];
     let n = GetLocaleInfoW(id, 3, b.as_mut_ptr(), 16).max(1) as usize - 1; // LOCALE_SABBREVLANGNAME
     let s = String::from_utf16_lossy(&b[..n]).to_uppercase();

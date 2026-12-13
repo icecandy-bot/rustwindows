@@ -21,6 +21,8 @@ enum Act {
     VolSlide,
     BrightSlide,
     Mute,
+    AppSlide(u8), // one app's volume in the mixer
+    AppMute(u8),
     WifiSwitch,
     Tile(u8),
     WifiMore,
@@ -697,7 +699,7 @@ fn note_x(w: i32, i: i32) -> RECT {
 
 fn size(k: Kind) -> (i32, i32) {
     match k {
-        Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders()),
+        Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders() + 40 * app_rows()),
         Kind::Cal => (330, CAL_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
         Kind::Start => (560, 640),
@@ -850,12 +852,17 @@ const MEDIA_H: i32 = 68; // the player card (and its gap) under the sliders
 
 /// The player card: under the sliders, above the footer.
 fn media_card(w: i32) -> RECT {
-    let t = SL_TOP + 44 * sliders() + 12;
+    let t = SL_TOP + 44 * sliders() + 40 * app_rows() + 12;
     r(16, t, w - 16, t + MEDIA_H - 8)
 }
 
 fn sliders() -> i32 {
     if BRIGHT.load(Relaxed) >= 0 { 2 } else { 1 }
+}
+
+/// Per-app volume rows under the master slider (the mixer), read when the panel opens.
+fn app_rows() -> i32 {
+    APP_VOLS.with_borrow(|v| v.len() as i32)
 }
 
 const CTX_W: i32 = 196; // right-click menu width, logical px
@@ -920,6 +927,11 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             }
             v.push((r(24, y, 60, y + 40), Act::Mute));
             v.push((r(64, y, w - 24, y + 40), Act::VolSlide));
+            for i in 0..app_rows() {
+                let y = SL_TOP + 44 * sliders() + 40 * i;
+                v.push((r(24, y, 52, y + 40), Act::AppMute(i as u8)));
+                v.push((r(144, y, w - 24, y + 40), Act::AppSlide(i as u8)));
+            }
             v.push((r(w - 54, h - 50, w - 14, h - 10), Act::Settings("ms-settings:")));
             v
         }
@@ -1229,6 +1241,7 @@ pub fn toggle(k: Kind) {
             }
             Kind::Quick => {
                 read_brightness();
+                read_app_vols();
                 read_nets();
                 crate::quick::refresh();
             }
@@ -1277,6 +1290,8 @@ unsafe fn slide(a: Act, x: i32, rect: RECT) {
     let f = ((x - rect.left - sc(8)) as f32 / (rect.right - rect.left - sc(16)) as f32).clamp(0.0, 1.0);
     if a == Act::VolSlide {
         set_volume((f * 100.0).round() as i32);
+    } else if let Act::AppSlide(i) = a {
+        set_app_vol(i as usize, (f * 100.0).round() as i32);
     } else {
         BRIGHT.store(((f * 100.0) as i32).max(1), Relaxed);
     }
@@ -1357,8 +1372,8 @@ unsafe fn app_menu(hw: HWND, i: usize, x: i32, y: i32) {
 
 unsafe fn run_act(a: Act, rect: RECT, x: i32) {
     match a {
-        Act::VolSlide | Act::BrightSlide => {
-            DRAG.set(if a == Act::VolSlide { 1 } else { 2 });
+        Act::VolSlide | Act::BrightSlide | Act::AppSlide(_) => {
+            DRAG.set(match a { Act::VolSlide => 1, Act::BrightSlide => 2, Act::AppSlide(i) => 10 + i, _ => 0 });
             SetCapture(FH.get());
             slide(a, x, rect);
         }
@@ -1426,6 +1441,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             }
         }
         Act::Mute => toggle_mute(),
+        Act::AppMute(i) => toggle_app_mute(i as usize),
         Act::Menu(i) => {
             close();
             if let Some(pick) = MPICK.take() {
@@ -1653,7 +1669,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             }
             // sliders sit together on one card
             let n = sliders();
-            surface(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n), card, sc(18));
+            surface(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n + 40 * app_rows()), card, sc(18));
             let mut y = SL_TOP;
             let b = BRIGHT.load(Relaxed);
             if b >= 0 {
@@ -1666,6 +1682,20 @@ unsafe fn paint(hw: HWND, k: Kind) {
             SelectObject(dc, f_glyph);
             text(dc, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, r(24, y, 60, y + 40), if muted { BAD } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
             track(dc, rs.iter().find(|(_, a)| *a == Act::VolSlide).unwrap().0, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 });
+            // the mixer: one row per app with sound, like the original volume mixer
+            APP_VOLS.with_borrow(|apps| {
+                for (i, a) in apps.iter().enumerate() {
+                    let y = SL_TOP + 44 * n + 40 * i as i32;
+                    g(Act::AppMute(i as u8), r(24, y + 6, 52, y + 34), card, mix(card, pal().text, 0.08), sc(28));
+                    SelectObject(dc, f_glyph);
+                    text(dc, if a.muted || a.vol == 0 { "\u{E74F}" } else { "\u{E767}" }, r(24, y, 52, y + 40), if a.muted { BAD } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
+                    SelectObject(dc, f_small);
+                    text(dc, &a.name, r(56, y, 140, y + 40), pal().text, DT_LEFT | DT_END_ELLIPSIS);
+                    if let Some((rc, _)) = rs.iter().find(|(_, act)| *act == Act::AppSlide(i as u8)) {
+                        track(dc, *rc, if a.muted { 0.0 } else { a.vol as f32 / 100.0 });
+                    }
+                }
+            });
             // the player: what plays now, previous / play-pause / next
             let mc = media_card(w);
             surface(dc, mc, card, sc(18));
@@ -2195,7 +2225,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 InvalidateRect(hw, null(), 0);
             }
             if DRAG.get() != 0 {
-                let want = if DRAG.get() == 1 { Act::VolSlide } else { Act::BrightSlide };
+                let want = match DRAG.get() { 1 => Act::VolSlide, 2 => Act::BrightSlide, d => Act::AppSlide(d - 10) };
                 if let Some((rc, a)) = rects(k).into_iter().find(|(_, a)| *a == want) {
                     slide(a, x, rc);
                 }
