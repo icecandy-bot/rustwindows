@@ -125,7 +125,7 @@ const WARN: u32 = winrust_common::style::WARN;
 const CALLBACK: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 const NO_WINDOW: u32 = 0x0800_0000;
-const BAR_H: i32 = 40;
+const BAR_H: i32 = 48; // like the Windows 11 taskbar; bar_size shifts it by -6/0/+8
 // hit-test results. Buttons (Start, pins, windows) are >= 0 in left-to-right order; tray apps are TAPP + index.
 const NONE: i32 = -1;
 const SEARCH: i32 = -10;
@@ -1958,7 +1958,7 @@ fn layout(w: i32) -> Layout {
     let btns_len = primary_n() as i32;
     let lead = lead_keys().len() as i32;
     let total_n = btns_len + lead; // + the search and Task View slots
-    let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
+    let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(48 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
     let group_n = total_n - i32::from(sl);
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = w - margin - (group_n * (bw + gap) - gap);
@@ -3415,7 +3415,7 @@ unsafe fn start_menu() {
         }
     });
     // Windows' own letters (#321): Win+X, U, U shuts down
-    fly::menu_keys(&["f", "o", "v", "y", "m", "w", "k", "g", "i", "t", "n", "e", "r", "d", "", "", "us", "ur", "uu"]);
+    fly::menu_keys(&["f", "o", "v", "y", "m", "w", "k", "g", "i", "t", "n", "e", "r", "d", "", "", "", "us", "uh", "ur", "uu"]);
 }
 
 /// Puts the open, not minimized windows side by side in the work area.

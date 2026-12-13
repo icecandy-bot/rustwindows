@@ -800,7 +800,7 @@ fn tile_under(x: i32, y: i32) -> Option<u8> {
 /// The pointer went far enough from where the button went down for a drag, not a click.
 fn dragging(g: (u8, (i32, i32), (i32, i32))) -> bool {
     let (_, (dx, dy), (x, y)) = g;
-    (x - dx).abs().max((y - dy).abs()) > sc(4)
+    (x - dx).abs().max((y - dy).abs()) > sc(12)
 }
 
 /// One step of a glide toward `to`: frame-rate independent, about 90% of the way in 160 ms.
