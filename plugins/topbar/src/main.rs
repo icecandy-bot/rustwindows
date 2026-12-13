@@ -1510,6 +1510,11 @@ fn file_explorer_exe() -> String {
     expand_env(r"%windir%\explorer.exe").to_lowercase()
 }
 
+/// WinRust's file manager, when installed: the File Explorer pin opens it, not the original Explorer.
+fn rust_explorer_exe() -> Option<PathBuf> {
+    std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|rx| rx.is_file())
+}
+
 /// The windows of WinRust's file manager belong to the File Explorer pin when there is one: that pin is what the user clicks
 /// to open "Explorer" here, and only windows of explorer.exe matched it, so its button never showed them (a minimized
 /// window looked gone and the click started a second one). Without such a pin they keep their own exe's button.
@@ -2958,6 +2963,12 @@ unsafe fn open(path: &[u16]) {
     }
     if p.to_lowercase().starts_with("ms-settings:") {
         return winrust_common::settings::open(&p); // needs Explorer as shell: it is started for the time Settings is open
+    }
+    // the File Explorer pin (or explorer.exe itself) opens WinRust's file manager when it is installed:
+    // the pin's .lnk still points at the original Explorer, so clicking it brought the old one back
+    let explorer = file_explorer_exe();
+    if (p.to_lowercase() == explorer || (p.to_lowercase().ends_with(".lnk") && lnk_target(path) == explorer)) && rust_explorer_exe().is_some_and(|rx| winrust_common::launch::program(&rx.to_string_lossy())) {
+        return;
     }
     // Store (MSIX) apps: by app id through the activation manager. A path into the protected package folder ("no app
     // associated") and shell:AppsFolder via explorer ("class not registered" when Explorer is not the shell) both fail.
