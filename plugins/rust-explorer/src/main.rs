@@ -2916,8 +2916,11 @@ mod tests {
         assert_eq!(ps_cd("a’b'c"), "Set-Location -LiteralPath 'a’’b''c'"); // the console output below is ASCII only
         let d = env::temp_dir().join(format!("rx {} a&b'c;d%PATH%e (f)^g!h$i`j", std::process::id()));
         fs::create_dir_all(&d).unwrap();
+        // temp_dir may hand back an 8.3 short name (C:\Users\RUNNER~1\... on CI) while the
+        // consoles print the long form; compare against the long form.
+        let d = fs::canonicalize(&d).unwrap();
         let sys = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32");
-        let ds = d.to_string_lossy().into_owned();
+        let ds = d.to_string_lossy().trim_start_matches(r"\\?\").to_owned();
         let out = std::process::Command::new(sys.join("cmd.exe")).raw_arg(format!("{} && cd", cmd_args(&ds))).stdin(std::process::Stdio::null()).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).lines().find(|l| !l.trim().is_empty()).map(str::trim), Some(ds.as_str()));
         let out = std::process::Command::new(sys.join(r"WindowsPowerShell\v1.0\powershell.exe"))
