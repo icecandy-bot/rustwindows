@@ -115,10 +115,47 @@ pub fn scan(done: impl FnOnce() + Send + 'static) {
         return;
     }
     std::thread::spawn(move || {
-        let found = list(false);
+        let found = watch_nearby();
         with(|s| (s.nearby, s.scanning) = (found, false));
         done();
     });
+}
+
+/// Nearby unpaired devices through a DeviceWatcher: a one-shot FindAllAsync on the unpaired
+/// selector returns almost nothing, the watcher is what actually discovers devices in range.
+fn watch_nearby() -> Vec<Dev> {
+    use windows::Devices::Enumeration::{DeviceInformationUpdate, DeviceWatcher};
+    let Ok(sel) = BluetoothDevice::GetDeviceSelectorFromPairingState(false) else { return vec![] };
+    let Ok(watcher) = DeviceInformation::CreateWatcherAqsFilter(&sel) else { return list(false) };
+    let found: std::sync::Arc<Mutex<Vec<Dev>>> = Default::default();
+    let f = found.clone();
+    let _ = watcher.Added(&TypedEventHandler::new(move |_, d: windows::core::Ref<DeviceInformation>| {
+        if let Some(d) = d.as_ref() {
+            if let (Ok(id), Ok(name)) = (d.Id(), d.Name()) {
+                let (id, name) = (id.to_string(), name.to_string());
+                if !name.trim().is_empty() {
+                    if let Ok(mut g) = f.lock() {
+                        if !g.iter().any(|x| x.id == id) {
+                            g.push(Dev { id, name, connected: false });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }));
+    let _ = watcher.Removed(&TypedEventHandler::new(|_, _: windows::core::Ref<DeviceInformationUpdate>| Ok(())));
+    if watcher.Start().is_err() {
+        return list(false);
+    }
+    std::thread::sleep(std::time::Duration::from_secs(10));
+    let _ = watcher.Stop();
+    let mut out = found.lock().map(|g| g.clone()).unwrap_or_default();
+    if out.is_empty() {
+        out = list(false);
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
 }
 
 fn pairing_text(code: i32) -> String {

@@ -297,7 +297,7 @@ fn own_exe() -> Option<std::path::PathBuf> {
 /// A second call while the first still waits is harmless.
 pub fn open(uri: &str) {
     if let (Some(page), Some(exe)) = (own_page(uri), own_exe()) {
-        if Command::new(exe).arg(page).stdin(Stdio::null()).creation_flags(0x0800_0000).spawn().is_ok() {
+        if Command::new(exe).arg(page).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok() {
             return;
         }
     }
