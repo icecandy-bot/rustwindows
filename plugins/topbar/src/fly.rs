@@ -11,6 +11,7 @@ use std::{
 pub enum Kind {
     Quick,
     Wifi,
+    Bluetooth,
     Cal,
     Start,
     Menu, // right-click menu of the bar
@@ -26,6 +27,10 @@ enum Act {
     WifiSwitch,
     Tile(u8),
     WifiMore,
+    BtMore,
+    BtSwitch,
+    BtDev(usize),
+    MixerToggle,
     Net(usize),
     NetOff, // the connected network's Disconnect button (shown on hover)
     Ctx(u8), // an item of the Wi-Fi panel's right-click menu
@@ -697,9 +702,63 @@ fn note_x(w: i32, i: i32) -> RECT {
     r(w - 48, CAL_H + 48 + 56 * i, w - 20, CAL_H + 76 + 56 * i)
 }
 
+/// Paired Bluetooth devices for the Bluetooth panel: (name, connected).
+static BT_DEVS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+fn read_bt_devs() {
+    std::thread::spawn(|| {
+        use windows::{
+            Devices::{Bluetooth::BluetoothDevice, Enumeration::DeviceInformation},
+            core::HSTRING,
+        };
+        let mut out: Vec<(String, bool)> = Vec::new();
+        if let Ok(sel) = BluetoothDevice::GetDeviceSelectorFromPairingState(true) {
+            if let Ok(all) = DeviceInformation::FindAllAsyncAqsFilter(&sel).and_then(|a| a.join()) {
+                for d in all {
+                    let (Ok(id), Ok(name)) = (d.Id(), d.Name()) else { continue };
+                    let name = name.to_string();
+                    if name.trim().is_empty() {
+                        continue;
+                    }
+                    let connected = BluetoothDevice::FromIdAsync(&HSTRING::from(id.to_string()))
+                        .and_then(|a| a.join())
+                        .and_then(|b| b.ConnectionStatus())
+                        .is_ok_and(|c| c.0 == 1);
+                    out.push((name, connected));
+                }
+            }
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        if let Ok(mut g) = BT_DEVS.lock() {
+            *g = out;
+        }
+    });
+}
+
+/// Bluetooth panel rows: (top, bottom) per device and the panel height.
+fn bt_rows() -> (Vec<(i32, i32)>, i32) {
+    let n = BT_DEVS.lock().map(|v| v.len()).unwrap_or(0).max(1);
+    let rows: Vec<(i32, i32)> = (0..n).map(|i| (64 + 52 * i as i32, 64 + 52 * (i as i32 + 1))).collect();
+    (rows, 64 + 52 * n as i32 + 56)
+}
+
+/// Resize the open flyout in place (the mixer dropdown grows/shrinks the panel).
+fn resize_fly(k: Kind) {
+    unsafe {
+        let (w, h) = (sc(size(k).0), sc(size(k).1));
+        let (x, _) = FIN.get();
+        let fy = pop_y(h);
+        FIN.set((x, fy));
+        SetWindowPos(FH.get(), null_mut(), x, fy, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowRgn(FH.get(), CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
+        InvalidateRect(FH.get(), null(), 1);
+    }
+}
+
 fn size(k: Kind) -> (i32, i32) {
     match k {
-        Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders() + 40 * app_rows()),
+        Kind::Quick => (360, 252 + 84 + MEDIA_H + 44 * sliders() + mixer_head() + 40 * app_rows()),
+        Kind::Bluetooth => (360, bt_rows().1),
         Kind::Cal => (330, CAL_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
         Kind::Start => (560, 640),
@@ -852,7 +911,7 @@ const MEDIA_H: i32 = 68; // the player card (and its gap) under the sliders
 
 /// The player card: under the sliders, above the footer.
 fn media_card(w: i32) -> RECT {
-    let t = SL_TOP + 44 * sliders() + 40 * app_rows() + 12;
+    let t = SL_TOP + 44 * sliders() + mixer_head() + 40 * app_rows() + 12;
     r(16, t, w - 16, t + MEDIA_H - 8)
 }
 
@@ -860,9 +919,18 @@ fn sliders() -> i32 {
     if BRIGHT.load(Relaxed) >= 0 { 2 } else { 1 }
 }
 
+thread_local! {
+    static MIXER_OPEN: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Per-app volume rows under the master slider (the mixer), read when the panel opens.
+/// Collapsed behind a dropdown header, like the original: only the header shows until opened.
 fn app_rows() -> i32 {
-    APP_VOLS.with_borrow(|v| v.len() as i32)
+    if MIXER_OPEN.get() { APP_VOLS.with_borrow(|v| v.len() as i32) } else { 0 }
+}
+
+fn mixer_head() -> i32 {
+    if APP_VOLS.with_borrow(|v| v.is_empty()) { 0 } else { 36 }
 }
 
 const CTX_W: i32 = 196; // right-click menu width, logical px
@@ -896,7 +964,7 @@ fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
 fn more(tile: u8) -> Option<Act> {
     match tile {
         0 => Some(Act::WifiMore),
-        1 => Some(Act::Settings("ms-settings:bluetooth")),
+        1 => Some(Act::BtMore),
         6 => Some(Act::Settings("ms-settings:network-mobilehotspot")),
         _ => None,
     }
@@ -927,8 +995,12 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             }
             v.push((r(24, y, 60, y + 40), Act::Mute));
             v.push((r(64, y, w - 24, y + 40), Act::VolSlide));
+            if mixer_head() > 0 {
+                let y = SL_TOP + 44 * sliders();
+                v.push((r(16, y, w - 16, y + 36), Act::MixerToggle));
+            }
             for i in 0..app_rows() {
-                let y = SL_TOP + 44 * sliders() + 40 * i;
+                let y = SL_TOP + 44 * sliders() + mixer_head() + 40 * i;
                 v.push((r(24, y, 52, y + 40), Act::AppMute(i as u8)));
                 v.push((r(144, y, w - 24, y + 40), Act::AppSlide(i as u8)));
             }
@@ -957,6 +1029,12 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             v.push((r(12, h - 44, w - 84, h - 8), Act::Settings("ms-settings:network-wifi")));
             v.push((r(w - 80, h - 44, w - 12, h - 8), Act::Settings("ms-settings:network-vpn"))); // #340
             v.extend(ctx_rects()); // last: on top of the rows
+            v
+        }
+        Kind::Bluetooth => {
+            let mut v: Vec<_> = bt_rows().0.into_iter().enumerate().map(|(i, (t, b))| (r(12, t, w - 12, b), Act::BtDev(i))).collect();
+            v.push((r(w - 58, 18, w - 16, 42), Act::BtSwitch));
+            v.push((r(12, h - 44, w - 12, h - 8), Act::Settings("ms-settings:bluetooth")));
             v
         }
         Kind::Menu => {
@@ -1245,6 +1323,7 @@ pub fn toggle(k: Kind) {
                 read_nets();
                 crate::quick::refresh();
             }
+            Kind::Bluetooth => read_bt_devs(),
             Kind::Cal => crate::notif::refresh(),
             Kind::Start => {
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
@@ -1378,6 +1457,22 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             slide(a, x, rect);
         }
         Act::WifiMore => toggle(Kind::Wifi),
+        Act::BtMore => toggle(Kind::Bluetooth),
+        Act::BtSwitch => {
+            if let Some(on) = crate::quick::bluetooth() {
+                crate::quick::set(false, !on);
+            }
+            read_bt_devs();
+        }
+        Act::BtDev(_) => {
+            // pairing/connecting lives on the settings page (WinRT has no connect call)
+            open(&wide("ms-settings:bluetooth"));
+            close();
+        }
+        Act::MixerToggle => {
+            MIXER_OPEN.set(!MIXER_OPEN.get());
+            resize_fly(Kind::Quick);
+        }
         Act::WifiSwitch => wifi_radio(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty())),
         Act::Tile(i) => match i {
             0 => wifi_radio(WIFI.get() < 0),
@@ -1669,7 +1764,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             }
             // sliders sit together on one card
             let n = sliders();
-            surface(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n + 40 * app_rows()), card, sc(18));
+            surface(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n + mixer_head() + 40 * app_rows()), card, sc(18));
             let mut y = SL_TOP;
             let b = BRIGHT.load(Relaxed);
             if b >= 0 {
@@ -1682,10 +1777,22 @@ unsafe fn paint(hw: HWND, k: Kind) {
             SelectObject(dc, f_glyph);
             text(dc, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, r(24, y, 60, y + 40), if muted { BAD } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
             track(dc, rs.iter().find(|(_, a)| *a == Act::VolSlide).unwrap().0, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 });
+            // the mixer dropdown header: per-app volume stays folded until opened, like the original
+            if mixer_head() > 0 {
+                let y = SL_TOP + 44 * n;
+                g(Act::MixerToggle, r(20, y + 2, w - 20, y + 34), card, mix(card, pal().text, 0.08), sc(10));
+                SelectObject(dc, f_label);
+                text(dc, t!("Громкость приложений", "App volume", ja: "アプリの音量", pt: "Volume dos apps", zh: "应用音量", tw: "應用程式音量"), r(28, y, w - 60, y + 36), pal().text, DT_LEFT);
+                SelectObject(dc, f_gs);
+                text(dc, if MIXER_OPEN.get() { "\u{E70E}" } else { "\u{E70D}" }, r(w - 56, y, w - 24, y + 36), pal().dim, DT_CENTER);
+            }
             // the mixer: one row per app with sound, like the original volume mixer
             APP_VOLS.with_borrow(|apps| {
                 for (i, a) in apps.iter().enumerate() {
-                    let y = SL_TOP + 44 * n + 40 * i as i32;
+                    if !MIXER_OPEN.get() {
+                        break;
+                    }
+                    let y = SL_TOP + 44 * n + mixer_head() + 40 * i as i32;
                     g(Act::AppMute(i as u8), r(24, y + 6, 52, y + 34), card, mix(card, pal().text, 0.08), sc(28));
                     SelectObject(dc, f_glyph);
                     text(dc, if a.muted || a.vol == 0 { "\u{E74F}" } else { "\u{E767}" }, r(24, y, 52, y + 40), if a.muted { BAD } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
@@ -1796,6 +1903,39 @@ unsafe fn paint(hw: HWND, k: Kind) {
                     text(dc, msg, r(16, CAL_H + 72, w - 16, CAL_H + 100), pal().dim, DT_CENTER);
                 }
             }
+        }
+        Kind::Bluetooth => {
+            let on = crate::quick::bluetooth() == Some(true);
+            SelectObject(dc, f_title);
+            text(dc, t!("Bluetooth", "Bluetooth", ja: "Bluetooth", pt: "Bluetooth", zh: "蓝牙", tw: "藍芽"), r(18, 18, w - 76, 42), pal().text, DT_LEFT);
+            let sw = r(w - 58, 18, w - 16, 42);
+            let ts = ease(hv(1_500_001, on));
+            let swh = sw.bottom - sw.top;
+            fill(dc, sw, mix(mix(card, pal().text, 0.18), pal().accent, ts), swh);
+            let kr = swh / 2 - sc(2);
+            let kx = sw.left + swh / 2 + ((sw.right - sw.left - swh) as f32 * ts) as i32;
+            let ky = (sw.top + sw.bottom) / 2;
+            fill(dc, RECT { left: kx - kr, top: ky - kr, right: kx + kr, bottom: ky + kr }, rgb(255, 255, 255), 2 * kr);
+            let devs = BT_DEVS.lock().map(|v| v.clone()).unwrap_or_default();
+            let (rows, _) = bt_rows();
+            if devs.is_empty() {
+                SelectObject(dc, f_txt);
+                text(dc, if on { t!("Нет сопряжённых устройств", "No paired devices", ja: "ペアリング済みデバイスなし", pt: "Sem dispositivos emparelhados", zh: "没有已配对的设备", tw: "沒有已配對的裝置") } else { t!("Включите Bluetooth, чтобы увидеть устройства", "Turn Bluetooth on to see devices", ja: "Bluetooth をオンにすると表示されます", pt: "Ative o Bluetooth para ver dispositivos", zh: "开启蓝牙以查看设备", tw: "開啟藍芽以檢視裝置") }, r(18, 70, w - 18, 110), pal().dim, DT_LEFT);
+            } else {
+                surface(dc, r(12, rows[0].0, w - 12, rows[rows.len() - 1].1), card, sc(14));
+                for (i, (name, connected)) in devs.iter().enumerate() {
+                    let (t, b) = rows[i];
+                    g(Act::BtDev(i), r(16, t + 4, w - 16, b - 4), card, mix(card, pal().text, 0.045), sc(10));
+                    SelectObject(dc, f_glyph);
+                    text(dc, "\u{E702}", r(20, t, 56, b), if *connected { pal().accent } else { pal().dim }, DT_CENTER);
+                    SelectObject(dc, f_txt);
+                    text(dc, name, r(60, t + 6, w - 24, t + 28), pal().text, DT_LEFT | DT_END_ELLIPSIS);
+                    SelectObject(dc, f_small);
+                    text(dc, if *connected { t!("Подключено", "Connected", ja: "接続済み", pt: "Conectado", zh: "已连接", tw: "已連線") } else { t!("Сопряжено", "Paired", ja: "ペアリング済み", pt: "Emparelhado", zh: "已配对", tw: "已配對") }, r(60, t + 28, w - 24, b - 4), if *connected { pal().accent } else { pal().dim }, DT_LEFT);
+                }
+            }
+            SelectObject(dc, f_label);
+            text(dc, t!("Настройки Bluetooth…", "Bluetooth settings…", ja: "Bluetooth 設定…", pt: "Configurações de Bluetooth…", zh: "蓝牙设置…", tw: "藍芽設定…"), r(18, h - 44, w - 18, h - 8), pal().accent, DT_LEFT);
         }
         Kind::Wifi => {
             let on = NETS.with_borrow(|n| !n.is_empty()) || WIFI.get() >= 0;

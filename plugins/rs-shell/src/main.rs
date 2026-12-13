@@ -140,6 +140,39 @@ unsafe fn keep_inside(h: HWND) {
 
 /// Keeps stray dialogs on screen for sessions without Explorer. A WinEvent hook, not a poll: nothing runs until a window
 /// shows, and only that window is looked at. Installed on its own thread, which pumps the messages the hook needs.
+/// Apps (Chrome's download list, "show in folder") start explorer.exe with /select,<file> or a folder path:
+/// that brought the original Explorer back. Catch those processes, end them, and open rust-explorer there instead.
+fn watch_explorer_opens() {
+    thread::spawn(|| {
+        let rx = dir().join("rust-explorer.exe");
+        loop {
+            thread::sleep(Duration::from_millis(700));
+            if !rx.is_file() || winrust_common::settings::explorer_lent() {
+                continue;
+            }
+            for pid in winrust_common::proc::pids("explorer.exe") {
+                let Some(cmd) = winrust_common::proc::cmdline(pid) else { continue };
+                let lower = cmd.to_lowercase();
+                let target = if let Some(i) = lower.find("/select,") {
+                    Some(cmd[i + 8..].trim().trim_matches('"').to_string())
+                } else if let Some(i) = lower.find("/select ") {
+                    Some(cmd[i + 8..].trim().trim_matches('"').to_string())
+                } else {
+                    None
+                };
+                let Some(target) = target.filter(|t| !t.is_empty()) else { continue };
+                winrust_common::proc::kill(pid);
+                let folder = std::path::Path::new(&target)
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from(&target));
+                log(&format!("explorer /select redirected to rust-explorer: {}", folder.display()));
+                let _ = quiet(&rx).arg(folder).spawn();
+            }
+        }
+    });
+}
+
 fn watch_stray_windows() {
     use windows_sys::Win32::UI::Accessibility::SetWinEventHook;
     unsafe extern "system" fn on_show(_hook: *mut std::ffi::c_void, _event: u32, h: HWND, id_object: i32, id_child: i32, _thread: u32, _time: u32) {
@@ -351,7 +384,7 @@ fn overlay() {
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     let replace = replace_on();
     log(&format!("overlay start (replace explorer: {replace})"));
-    if replace { watch_stray_windows(); } // Explorer is ended below: keep its dialogs on screen (#191)
+    if replace { watch_stray_windows(); watch_explorer_opens(); } // Explorer is ended below: keep its dialogs on screen (#191)
     let wp = thread::spawn(|| winrust_common::wallpaper::bmp(false)); // the BMP the desktop window paints; the system wallpaper stays Explorer's
     if !bar_up() { log(&format!("topbar spawn -> {:?}", quiet(find_exe("topbar.exe")).spawn().map(|_| ()))); }
     // Win+I / Win+E / Win+D live in reshell: its Run entry may be missing (another account's HKCU), and without it Explorer's own Win+I

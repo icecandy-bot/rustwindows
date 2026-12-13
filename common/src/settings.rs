@@ -207,6 +207,19 @@ fn run(uri: &str) {
         mark_autostart_done();
         let _ = proc::start_shell_explorer();
         wait(200, explorer_shell);
+        if !explorer_shell() {
+            // Explorer never became the shell: put our desktop (the wallpaper) back at once
+            // instead of leaving a black screen while Settings fails to appear.
+            proc::kill_shell_explorers();
+            let rx = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rust-explorer\rust-explorer.exe");
+            if rx.is_file() && !proc::pids("rust-explorer.exe").into_iter().any(has_desktop) {
+                let _ = Command::new(rx).arg("--desktop").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            }
+            if !lent.is_null() {
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(lent) };
+            }
+            return;
+        }
         // the shell window appears before the immersive shell services behind it are up
         wait(150, explorer_tray);
         sleep(Duration::from_secs(1));
@@ -234,7 +247,7 @@ fn run(uri: &str) {
         loop {
             let enrolling = !proc::pids(ENROLL).is_empty();
             // never on screen within a minute: it will not show any more (Explorer must not stay as the shell for good)
-            if !enrolling && (bad >= 5 || proc::pids(SETTINGS).is_empty() || (!shown && waited >= 30)) {
+            if !enrolling && (bad >= 5 || proc::pids(SETTINGS).is_empty() || (!shown && waited >= 10)) {
                 break;
             }
             sleep(Duration::from_secs(2));
