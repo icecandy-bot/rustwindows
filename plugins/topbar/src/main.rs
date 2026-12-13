@@ -3871,6 +3871,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             InvalidateRect(hwnd, null(), 0);
         }
         WM_DROPFILES => on_drop(hwnd, wp as HDROP),
+        WM_TIMER if wp == 9 => {
+            // only the language label: repaint when it changed, nothing otherwise
+            thread_local! { static LAST_LANG: RefCell<String> = const { RefCell::new(String::new()) }; }
+            let now = lang_name();
+            if LAST_LANG.with_borrow(|l| *l != now) {
+                LAST_LANG.set(now);
+                repaint_if_changed(hwnd, false);
+            }
+        }
         WM_TIMER if wp == 8 => {
             // window events since the last look (win_event): one refresh for the whole burst
             KillTimer(hwnd, 8);
@@ -4119,6 +4128,7 @@ fn main() {
         refresh();
         announce(); // apps already running re-add their icons to us
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
+        SetTimer(hwnd, 9, 150, None); // IME mode （中/英）: no event reaches the bar when Shift toggles it in another app
         BAR.store(hwnd as isize, Relaxed);
         hist::init(hwnd);
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)

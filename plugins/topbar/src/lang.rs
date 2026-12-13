@@ -86,7 +86,7 @@ thread_local! {
 /// asked of its IME window; None when it cannot be told. Cached: the paint signature asks every tick.
 unsafe fn ime_native(tid: u32) -> Option<bool> {
     let (at, was) = IME_MODE.get();
-    if now_ms().saturating_sub(at) < 200 {
+    if now_ms().saturating_sub(at) < 100 {
         return was;
     }
     let mut gi: GUITHREADINFO = zeroed();
