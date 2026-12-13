@@ -110,8 +110,8 @@ pub(crate) unsafe fn unregister(host: HWND, ids: &mut Vec<isize>) {
 }
 
 /// Paints the cards (background, title row with icon and close box, big icon where DWM shows no preview) of `host`.
-/// `sel` gets the accent ring.
-pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isize], sel: Option<usize>) {
+/// `sel` gets the accent ring; its × turns red while the pointer is on it (`close_hot`), like Windows.
+pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isize], sel: Option<usize>, close_hot: bool) {
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(host, &mut ps);
     let mut r: RECT = zeroed();
@@ -138,7 +138,10 @@ pub(crate) unsafe fn paint(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[isi
         let x = close_rect(c);
         text(mem, &String::from_utf16_lossy(&b[..n]), RECT { left: c.left + sc(30), top: c.top, right: x.left - sc(4), bottom: c.top + t }, pal().text, 0);
         if on {
-            text(mem, "\u{2715}", x, pal().text, DT_CENTER);
+            if close_hot {
+                fill(mem, x, winrust_common::style::rgb(232, 17, 35), sc(6));
+            }
+            text(mem, "\u{2715}", x, if close_hot { winrust_common::style::rgb(255, 255, 255) } else { pal().text }, DT_CENTER);
         }
         if ids.get(k).is_none_or(|&id| id == 0) {
             let a = preview_area(c);
@@ -162,6 +165,7 @@ thread_local! {
     static PV: RefCell<(Vec<HWND>, Vec<RECT>, Vec<isize>, Option<usize>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), None)) };
     static PV_BTN: Cell<i32> = const { Cell::new(NONE) };
     static PV_AWAY: Cell<u64> = const { Cell::new(0) };
+    static PV_CLOSE_HOT: Cell<bool> = const { Cell::new(false) }; // the pointer is on the selected card's ×
 }
 
 /// Shows the windows of app button `btn` as live previews above it. False when it has no windows (the caller shows the tip).
@@ -206,6 +210,7 @@ pub(crate) unsafe fn hide_preview() {
         return;
     }
     KillTimer(pv, 1);
+    PV_CLOSE_HOT.set(false);
     ShowWindow(pv, SW_HIDE);
     let (_, _, mut ids, _) = PV.take();
     unregister(pv, &mut ids);
@@ -215,11 +220,16 @@ pub(crate) unsafe fn hide_preview() {
 pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
     match msg {
-        WM_PAINT => PV.with_borrow(|(w, r, ids, sel)| paint(hwnd, w, r, ids, *sel)),
+        WM_PAINT => PV.with_borrow(|(w, r, ids, sel)| paint(hwnd, w, r, ids, *sel, PV_CLOSE_HOT.get())),
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
         WM_MOUSEMOVE => {
             let k = PV.with_borrow(|p| card_at(&p.1, x, y));
-            if PV.with_borrow_mut(|p| std::mem::replace(&mut p.3, k)) != k {
+            let hot = k.is_some_and(|k| PV.with_borrow(|p| {
+                let c = close_rect(&p.1[k]);
+                x >= c.left && x < c.right && y >= c.top && y < c.bottom
+            }));
+            let changed = PV.with_borrow_mut(|p| std::mem::replace(&mut p.3, k)) != k;
+            if changed || PV_CLOSE_HOT.replace(hot) != hot {
                 InvalidateRect(hwnd, null(), 0);
             }
         }

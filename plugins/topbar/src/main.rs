@@ -637,6 +637,7 @@ thread_local! {
     // where the pointer was when the switcher opened: a window appearing under a still pointer gets a WM_MOUSEMOVE,
     // which must not pick the card under it (#183, #116); None once the pointer really moved
     static SW_PT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    static SW_CLOSE_HOT: Cell<bool> = const { Cell::new(false) }; // the pointer is on the selected card's × (painted red)
     // a game's cursor clip when the switcher opened, and its window: put back on close when we return to it
     static SW_CLIP: Cell<Option<(RECT, HWND)>> = const { Cell::new(None) };
 }
@@ -682,6 +683,7 @@ unsafe fn alt_tab(back: bool) {
         SW.set((v, if n == 1 { 0 } else if back { n - 1 } else { 1 }));
         SW_MON.set(mon);
         SW_PT.set(Some(cursor()));
+        SW_CLOSE_HOT.set(false);
         // a game in mouse-look clips the pointer to a pixel at its center and re-clips it while it keeps the focus, so the
         // pointer snaps back the moment it leaves the cards. Take the focus (as the system switcher does) so the game lets
         // the pointer go anywhere, and release the clip too in case it keeps it without the focus.
@@ -779,10 +781,17 @@ unsafe extern "system" fn sw_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
     let at = || SW_CARDS.with_borrow(|(r, _)| thumbs::card_at(r, x, y));
     match msg {
-        WM_PAINT => SW.with_borrow(|(v, sel)| SW_CARDS.with_borrow(|(r, ids)| thumbs::paint(hwnd, v, r, ids, Some(*sel)))),
+        WM_PAINT => SW.with_borrow(|(v, sel)| SW_CARDS.with_borrow(|(r, ids)| thumbs::paint(hwnd, v, r, ids, Some(*sel), SW_CLOSE_HOT.get()))),
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
         // the pointer picks a card, a click switches to it, a middle click or × closes it, the wheel steps through
         WM_MOUSEMOVE => {
+            let hot = at().is_some_and(|k| SW_CARDS.with_borrow(|(r, _)| {
+                let c = thumbs::close_rect(&r[k]);
+                x >= c.left && x < c.right && y >= c.top && y < c.bottom
+            }));
+            if SW_CLOSE_HOT.replace(hot) != hot {
+                InvalidateRect(hwnd, null(), 0);
+            }
             if opt(Opt::NoAltHover) != 0 || SW_PT.get().is_some_and(|p| p == cursor()) {
                 return 0;
             }
@@ -3676,7 +3685,8 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                 // several windows of one app: pick which one (the same list the right-click menu opens with)
                 (Some(_), true) if wins.len() > 1 => {
                     let bar = BAR.load(Relaxed) as HWND;
-                    if opt(Opt::ClickPreview) == 0 || !thumbs::show_preview(h, tip_cx(&bar_layout(bar), h)) {
+                    // previews by default, like Windows; 2 = the user turned them off in settings
+                    if opt(Opt::ClickPreview) == 2 || !thumbs::show_preview(h, tip_cx(&bar_layout(bar), h)) {
                         app_menu(bar, h); // (#358)
                     }
                 }
